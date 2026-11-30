@@ -1,0 +1,105 @@
+//! Smoke Test verifying `fx_sim.entpkg/graphs/particles.esn`:
+//!   - First 20 frames (t < 0.7s): Dry desert combat roll -> sunlit billowy dust plume + sand grit
+//!   - Next 20 frames (t >= 0.7s): Water wading roll -> ballistic sparkling water splash arc
+use "fx_sim.entpkg";
+use "geometry.entpkg";
+
+kernel fx_smoke.lens@1 {
+    requires { field.write; }
+    output result: Rows<Lens>;
+    compute {
+        return lens_looking(vec3(0.0, 1.8, -4.5), vec3(0.0, 0.7, 0.0), 0.94);
+    }
+}
+
+kernel fx_smoke.light@1 {
+    requires { field.write; }
+    output result: Rows<FxLight>;
+    compute {
+        return FxLight {
+            sun_dir: normalize(vec3(0.55, 0.58, 0.60)),
+            sun_col: vec3(4.2, 3.85, 3.3),
+            sky_col: vec3(0.24, 0.48, 0.84),
+            dust_albedo: vec3(0.46, 0.38, 0.28),
+            water_tint: vec3(0.72, 0.84, 0.94)
+        };
+    }
+}
+
+kernel fx_smoke.emitter@1 {
+    requires { field.write; time.read; }
+    output result: Rows<FxEmitter>;
+    compute {
+        let t = time();
+        let in_w = if t >= 0.70 { 1 } else { 0 };
+        let px = (t - 0.70) * 1.4;
+        return FxEmitter {
+            pos: vec3(px, if in_w != 0 { -0.15 } else { 0.05 }, 0.0),
+            vel_xz: vec2(3.6, 0.2),
+            fwd_xz: vec2(1.0, 0.0),
+            wind: vec3(0.8, 0.0, 0.2),
+            in_water: in_w,
+            grounded: 1,
+            speed: 3.8,
+            walk_phase: t * 11.0,
+            roll_w: 0.85,
+            impact: 0.35,
+            slash_w: 0.0,
+            blade_pos: vec3(px, 0.7, 0.0),
+            blade_dir: vec3(1.0, 0.2, 0.0),
+            water_y: 0.0,
+            dt: 0.033,
+            cut_id: 0
+        };
+    }
+}
+
+kernel fx_smoke.bg@1 {
+    requires { field.read; field.write; }
+    input lens_in: Rows<Lens>;
+    output result: Grid<Vec4 as f16>;
+    compute {
+        let q = coord();
+        let ext = max(domain(), vec2(1.0, 1.0));
+        let l = at(lens_in, 0);
+        let rd = ray(l, q, ext);
+        let hit_g = rd.y < -0.002;
+        let t_g = if hit_g { (0.0 - l.eye.y) / rd.y } else { 100.0 };
+        let col = if hit_g { vec3(0.28, 0.24, 0.18) } else { mix(vec3(0.24, 0.48, 0.84), vec3(0.06, 0.20, 0.56), clamp(rd.y * 2.0, 0.0, 1.0)) };
+        return vec4(col, min(t_g, 100.0));
+    }
+}
+
+kernel fx_smoke.comp@1 {
+    requires { field.read; field.write; }
+    input bg: Grid<Vec4 as f16>;
+    input fx_tex: Grid<Vec4 as f16>;
+    output result: Image;
+    compute {
+        let q = coord();
+        let ext = max(domain(), vec2(1.0, 1.0));
+        let uv = (q + vec2(0.5, 0.5)) / ext;
+        let base = at(bg, q).xyz;
+        let c = fx_composite(base, fx_tex, uv);
+        let tone = c / (vec3(1.0, 1.0, 1.0) + c);
+        return vec4(pow(clamp(tone, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), vec3(0.4545, 0.4545, 0.4545)), 1.0);
+    }
+}
+
+node cam: fx_smoke.lens@1 { domain = 1; }
+node lgt: fx_smoke.light@1 { domain = 1; }
+node em: fx_smoke.emitter@1 { domain = 1; }
+node bg: fx_smoke.bg@1 { lens_in <- cam.result; domain = window(); }
+node fx: graph "fx_sim.entpkg/graphs/particles.esn" {
+    emitter <- em.result;
+    light <- lgt.result;
+    lens <- cam.result;
+    scene_hdr <- bg.result;
+}
+node out_img: fx_smoke.comp@1 {
+    bg <- bg.result;
+    fx_tex <- fx.fx;
+    domain = size(bg);
+}
+
+output result <- out_img.result;

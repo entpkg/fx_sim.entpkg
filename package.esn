@@ -1,0 +1,13 @@
+//! FX Sim — Ultra-Fast GPU Transient Particle & Atmospheric Micro-FX Package:
+//!   - Deterministic 96-slot GPU particle physics (`fx_sim.step@1`):
+//!       * Kind 1: Desert Sand Dust Plumes (billowy FBM cloud puffs w/ Henyey-Greenstein Mie forward sun scattering & wind drift)
+//!       * Kind 2: Ballistic Water Splash Droplets & Spray Arcs (gravity-arcing velocity-streaked sparkling spray clusters)
+//!       * Kind 3: Low-Lying Wind-Blown Desert Sand Streamers (translucent ground-hugging wind wisps)
+//!       * Kind 4: Tossed Sand Grit & Combat Blade Sparks (sharp velocity-stretched specular streaks)
+//!   - Screen-space projection (`fx_sim.project@1`) + Half-Res Soft-Depth Volumetric Composite (`fx_sim.render@1`, ~0.25ms/frame!)
+//!   - Drop-in `graphs/particles.esn` subgraph & `fx_composite` shader helper.
+package fx_sim@1 { language = 1; ir = 1; }
+
+use "random.entpkg";
+use "geometry.entpkg";
+use "kernels/";

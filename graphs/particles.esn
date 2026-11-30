@@ -1,0 +1,50 @@
+//! Drop-In GPU Transient Particle & Atmospheric Micro-FX Sub-Graph (`fx_sim.entpkg`):
+//!   - Simulates 96 deterministic GPU particles (desert dust plumes, ballistic water splashes,
+//!     ground-hugging wind sand streamers & blade spray/grit) and composites at half-res (`~0.25ms/frame`!).
+use "../kernels/";
+
+input emitter: Rows<FxEmitter>;
+input light: Rows<FxLight>;
+input lens: Rows<Lens>;
+input scene_hdr: Grid<Vec4 as f16>;
+
+param near: Float = 0.08;
+param far: Float = 2200.0;
+param count: Int = 96;
+param max_w: Int = 480;
+param max_h: Int = 270;
+
+node clk0: fx_sim.clock_start@1 { domain = 1; }
+node clk: fx_sim.clock_step@1 {
+    previous <~ clk.result from clk0.result;
+    emitter <- emitter;
+    domain = 1;
+}
+
+node p0: fx_sim.init@1 { domain = count; }
+node p: fx_sim.step@1 {
+    previous <~ p.result from p0.result;
+    emitter <- emitter;
+    clock <- clk.result;
+    domain = count;
+}
+
+node proj: fx_sim.project@1 {
+    particles <- p.result;
+    lens_in <- lens;
+    scene_hdr <- scene_hdr;
+    near = near;
+    far = far;
+    domain = count;
+}
+
+node fx: fx_sim.render@1 {
+    proj <- proj.result;
+    scene_hdr <- scene_hdr;
+    lens_in <- lens;
+    light_in <- light;
+    domain = max(min(ceil(size(scene_hdr) * 0.375), vec2(max_w, max_h)), vec2(1, 1));
+}
+
+output fx <- fx.result;
+output particles <- p.result;

@@ -1,0 +1,7 @@
+scene smoke.esn
+window 384 216 1.0
+frame 0.0 to 0.66 every 0.033
+expect fx.particles[0].kind = 1
+frame 0.693 to 1.32 every 0.033
+expect fx.particles[0].kind = 2
+expect out_img.result[0].w = 1.0

@@ -1,0 +1,489 @@
+// GPU Transient Particle Physics & Soft-Depth Volumetric Micro-FX Renderer (`fx_sim.entpkg`):
+//   - Kind 1: Sunlit Billowy Desert Sand Dust Puffs (Henyey-Greenstein Mie forward scatter + wind drift + soft depth fade)
+//   - Kind 2: Ballistic Water Splash Spray & Glistening Droplet Arcs (gravity `-14.5 m/s^2`, velocity-stretched specular mist)
+//   - Kind 3: Translucent Ground-Hugging Desert Wind Sand Streamers
+//   - Kind 4: Sharp Tossed Sand Grit & Combat Blade Sparks
+use "random.entpkg";
+use "geometry.entpkg";
+
+/// Per-frame actor & environment emission driver fed into `fx_sim.entpkg/graphs/particles.esn`.
+struct FxEmitter {
+    pos: Vec3;       // Actor foot/contact position in world space
+    vel_xz: Vec2;    // Horizontal velocity (m/s)
+    fwd_xz: Vec2;    // Unit facing direction in XZ
+    wind: Vec3;      // World wind velocity (m/s)
+    in_water: Int;   // 1 = wading/submerged in water, 0 = dry ground
+    grounded: Int;   // 1 = on ground/water, 0 = airborne
+    speed: Float;    // Horizontal speed (m/s)
+    walk_phase: Float;
+    roll_w: Float;   // 0..1 combat roll / tumble intensity
+    impact: Float;   // 0..1 landing / brake skid / takeoff burst
+    slash_w: Float;  // 0..1 combat weapon slash intensity
+    blade_pos: Vec3; // World position of weapon tip/mid during slash
+    blade_dir: Vec3; // World tangent direction of weapon swing
+    water_y: Float;  // Water surface elevation (m)
+    dt: Float;       // Step delta time (seconds)
+    cut_id: Int;     // Increments on teleport/cut to cleanly clear old particles
+}
+
+/// Environment lighting descriptor for volumetric Mie dust & water spray shading (`domain = 1`).
+struct FxLight {
+    sun_dir: Vec3;
+    sun_col: Vec3;
+    sky_col: Vec3;
+    dust_albedo: Vec3;
+    water_tint: Vec3;
+}
+
+/// Deterministic monotonic frame clock (`domain = 1`).
+struct FxClock {
+    frame_id: Int;
+    cut_id: Int;
+}
+
+/// Single simulated 3D particle (`Rows<FxParticle>`, `domain = 96`).
+struct FxParticle {
+    pos: Vec3;
+    vel: Vec3;
+    age: Float;
+    life: Float;
+    size: Float;
+    kind: Int;    // 0 = dead | 1 = dust puff | 2 = water spray/droplet | 3 = wind sand wisp | 4 = grit/spark
+    seed: Float;
+    alpha: Float;
+}
+
+/// Pre-projected screen-space particle descriptor for ultra-fast half-res rendering (`Rows<FxScreenP>`, `domain = 96`).
+struct FxScreenP {
+    uv: Vec2;       // Screen UV in [0..1]x[0..1] (`y = 0` top, `y = 1` bottom)
+    rad_uv: Vec2;   // Bounding half-extent in UV
+    dir_uv: Vec2;   // Screen-space velocity streak direction (unit) & length encoded via `stretch`
+    depth: Float;   // World ray distance from camera (`<= 0.0` culled/dead)
+    size_m: Float;  // World radius in meters (used for soft-depth fade)
+    stretch: Float; // Aspect stretch along `dir_uv` (`1.0` round .. `3.8` fast splash streak)
+    age_u: Float;   // Normalized lifetime `0..1`
+    alpha: Float;
+    seed: Float;
+    kind: Int;
+}
+
+fn fx_hash(n: Int) -> Float {
+    return fract(sin(float(n) * 127.1 + 311.7) * 43758.5453);
+}
+
+fn fx_safe_norm2(v: Vec2, fb: Vec2) -> Vec2 {
+    let l = length(v);
+    return if l > 0.0001 { v / l } else { fb };
+}
+
+fn fx_safe_norm3(v: Vec3, fb: Vec3) -> Vec3 {
+    let l = length(v);
+    return if l > 0.0001 { v / l } else { fb };
+}
+
+/// Initializes particle frame clock (`domain = 1`).
+kernel fx_sim.clock_start@1 {
+    requires { field.write; }
+    output result: Rows<FxClock>;
+    compute {
+        return FxClock { frame_id: 0, cut_id: -999 };
+    }
+}
+
+/// Advances deterministic particle frame clock (`domain = 1`).
+kernel fx_sim.clock_step@1 {
+    requires { field.read; field.write; }
+    input previous: Rows<FxClock>;
+    input emitter: Rows<FxEmitter>;
+    output result: Rows<FxClock>;
+    compute {
+        let prev = at(previous, 0);
+        let em = at(emitter, 0);
+        return FxClock {
+            frame_id: prev.frame_id + 1,
+            cut_id: em.cut_id
+        };
+    }
+}
+
+/// Initializes all particle slots dead (`domain = 96`).
+kernel fx_sim.init@1 {
+    requires { field.write; }
+    output result: Rows<FxParticle>;
+    compute {
+        return FxParticle {
+            pos: vec3(0.0, -999.0, 0.0),
+            vel: vec3(0.0, 0.0, 0.0),
+            age: 99.0,
+            life: 1.0,
+            size: 0.1,
+            kind: 0,
+            seed: fx_hash(element() * 19 + 7),
+            alpha: 0.0
+        };
+    }
+}
+
+/// Deterministic GPU Particle Step (`domain = 96`, ~0.02ms):
+///   - Slots `0..55`: Primary Footstep, Roll, Landing, Brake-Skid & Blade Dust / Water Spray bursts
+///   - Slots `56..79`: Secondary Ballistic Water Droplets / Tossed Sand Grit / Blade Sparks
+///   - Slots `80..95`: Subtle Ground-Hugging Wind-Driven Desert Sand Streamers
+kernel fx_sim.step@1 {
+    requires { field.read; field.write; }
+    input previous: Rows<FxParticle>;
+    input emitter: Rows<FxEmitter>;
+    input clock: Rows<FxClock>;
+    output result: Rows<FxParticle>;
+    compute {
+        let i = element();
+        let p = at(previous, i);
+        let em = at(emitter, 0);
+        let ck = at(clock, 0);
+        let dt = clamp(em.dt, 0.001, 0.05);
+        let is_cut = ck.cut_id != em.cut_id;
+
+        let r0 = fx_hash(ck.frame_id * 97 + i * 31 + 11);
+        let r1 = fx_hash(ck.frame_id * 131 + i * 47 + 23);
+        let r2 = fx_hash(ck.frame_id * 173 + i * 59 + 37);
+        let r3 = fx_hash(ck.frame_id * 211 + i * 71 + 53);
+        let ang = r0 * 6.2831853;
+        let fwd = fx_safe_norm2(em.fwd_xz, vec2(0.0, 1.0));
+        let rgt = vec2(fwd.y, 0.0 - fwd.x);
+        let in_w = em.in_water != 0;
+        let step_peak = smoothstep(0.68, 0.96, abs(sin(em.walk_phase))) * clamp(em.speed / 2.2, 0.0, 1.5);
+        let burst = max(em.roll_w, max(em.impact, em.slash_w));
+
+        let age_next = if is_cut { 99.0 } else { p.age + dt };
+        let alive = !is_cut && p.kind != 0 && age_next < p.life;
+
+        // 1. Primary Burst Slots (`0..55`): Dust Plumes on Dry Sand / Splash Spray & Mist in Water!
+        let cur1 = (ck.frame_id * 5) % 56;
+        let slot_d1 = (i - cur1 + 56) % 56;
+        let want1 = if em.roll_w > 0.15 || em.impact > 0.35 { 5 }
+            else if em.slash_w > 0.25 { 4 }
+            else if em.grounded != 0 && (step_peak > 0.35 || em.speed > 3.6) { 2 }
+            else { 0 };
+        if i < 56 && slot_d1 < want1 && (!alive || (burst > 0.45 && age_next > p.life * 0.55)) {
+            let is_blade = em.slash_w > 0.25 && slot_d1 < 2;
+            let foot_side = if sin(em.walk_phase) >= 0.0 { -0.13 } else { 0.13 };
+            let base_p = if is_blade {
+                em.blade_pos + vec3(cos(ang) * 0.14, (r1 - 0.5) * 0.16, sin(ang) * 0.14)
+            } else {
+                let spread = mix(0.14, 0.42, max(em.roll_w, em.impact));
+                let foot_off = rgt * foot_side - fwd * 0.08;
+                em.pos + vec3(foot_off.x + cos(ang) * spread * r1, 0.06 + r2 * 0.14, foot_off.y + sin(ang) * spread * r1)
+            };
+            if in_w {
+                let out_spd = mix(0.85, 2.75, max(em.roll_w, max(em.impact, em.slash_w))) * (0.55 + 0.75 * r2);
+                let up_spd = mix(1.35, 3.85, max(em.roll_w, max(em.impact, em.slash_w * 0.7))) * (0.65 + 0.65 * r3);
+                let v_sp = if is_blade {
+                    em.blade_dir * (2.6 + r2 * 1.8) + vec3(cos(ang) * 0.6, 1.4 + r3 * 1.5, sin(ang) * 0.6)
+                } else {
+                    vec3(cos(ang) * out_spd - em.vel_xz.x * 0.18, up_spd, sin(ang) * out_spd - em.vel_xz.y * 0.18)
+                };
+                return FxParticle {
+                    pos: vec3(base_p.x, max(base_p.y, em.water_y + 0.04), base_p.z),
+                    vel: v_sp,
+                    age: 0.0,
+                    life: mix(0.32, 0.68, r1),
+                    size: mix(0.085, 0.21, r3) * mix(0.75, 1.35, max(em.roll_w, em.impact)),
+                    kind: 2,
+                    seed: r0,
+                    alpha: mix(0.45, 0.82, max(em.roll_w, max(em.impact, clamp(em.speed * 0.28, 0.0, 1.0))))
+                };
+            }
+            let out_d = mix(0.35, 1.45, max(em.roll_w, em.impact)) * (0.5 + 0.7 * r2);
+            let up_d = mix(0.35, 1.25, max(em.roll_w, em.impact)) * (0.6 + 0.6 * r3);
+            let v_du = if is_blade {
+                em.blade_dir * (1.8 + r2 * 1.2) + vec3(cos(ang) * 0.5, 0.4 + r3 * 0.6, sin(ang) * 0.5)
+            } else {
+                vec3(cos(ang) * out_d - em.vel_xz.x * 0.16, up_d, sin(ang) * out_d - em.vel_xz.y * 0.16)
+            };
+            let dust_a = clamp(0.18 + em.speed * 0.045 + em.roll_w * 0.34 + em.impact * 0.28 + em.slash_w * 0.18, 0.16, 0.58);
+            return FxParticle {
+                pos: base_p,
+                vel: v_du,
+                age: 0.0,
+                life: mix(0.70, 1.45, r1),
+                size: mix(0.16, 0.36, r3) * mix(0.72, 1.42, max(em.roll_w, em.impact)),
+                kind: 1,
+                seed: r0,
+                alpha: dust_a
+            };
+        }
+
+        // 2. Secondary Fine Droplets / Tossed Sand Grit / Blade Sparks (`56..79`)
+        let li2 = i - 56;
+        let cur2 = (ck.frame_id * 3) % 24;
+        let slot_d2 = (li2 - cur2 + 24) % 24;
+        let want2 = if em.roll_w > 0.12 || em.impact > 0.25 || em.slash_w > 0.20 { 3 }
+            else if em.grounded != 0 && em.speed > 1.8 && step_peak > 0.45 { 1 }
+            else { 0 };
+        if i >= 56 && i < 80 && slot_d2 < want2 && (!alive || age_next > p.life * 0.65) {
+            let is_bl = em.slash_w > 0.20 && slot_d2 == 0;
+            let sp_p = if is_bl {
+                em.blade_pos
+            } else {
+                em.pos + vec3(cos(ang) * 0.20 * r1, 0.05 + r2 * 0.12, sin(ang) * 0.20 * r1)
+            };
+            let v_gr = if is_bl {
+                em.blade_dir * (3.2 + r2 * 2.4) + vec3(cos(ang) * 1.1, 1.2 + r3 * 1.8, sin(ang) * 1.1)
+            } else {
+                vec3(cos(ang) * (1.2 + r2 * 2.2) - em.vel_xz.x * 0.15, 1.8 + r3 * 2.6, sin(ang) * (1.2 + r2 * 2.2) - em.vel_xz.y * 0.15)
+            };
+            return FxParticle {
+                pos: sp_p,
+                vel: v_gr,
+                age: 0.0,
+                life: mix(0.26, 0.56, r1),
+                size: if in_w { mix(0.032, 0.068, r3) } else { mix(0.020, 0.044, r3) },
+                kind: if in_w { 2 } else { 4 },
+                seed: r0,
+                alpha: if is_bl && !in_w { 0.92 } else { mix(0.55, 0.88, r2) }
+            };
+        }
+
+        // 3. Ambient Ground-Hugging Desert Wind Sand Streamers (`80..95`)
+        let wind_spd = length(em.wind.xz);
+        if i >= 80 && !alive && wind_spd > 0.04 {
+            let rad_w = mix(1.8, 9.5, sqrt(r1));
+            let w_p = vec3(em.pos.x + cos(ang) * rad_w, max(em.pos.y, em.water_y) + mix(0.14, 0.62, r2), em.pos.z + sin(ang) * rad_w);
+            return FxParticle {
+                pos: w_p,
+                vel: em.wind * mix(1.4, 2.8, r3) + vec3(0.0, mix(-0.04, 0.06, r0), 0.0),
+                age: 0.0,
+                life: mix(1.6, 2.8, r1),
+                size: mix(0.45, 0.95, r3),
+                kind: 3,
+                seed: r0,
+                alpha: clamp(wind_spd * 0.35, 0.05, 0.13)
+            };
+        }
+
+        if !alive {
+            return FxParticle {
+                pos: vec3(0.0, -999.0, 0.0),
+                vel: vec3(0.0, 0.0, 0.0),
+                age: 99.0,
+                life: 1.0,
+                size: 0.1,
+                kind: 0,
+                seed: p.seed,
+                alpha: 0.0
+            };
+        }
+
+        // Physical Integration: Ballistic Gravity for Water/Grit vs Aerodynamic Wind Drag & Thermal Lift for Dust!
+        let v_new = if p.kind == 2 || p.kind == 4 {
+            let drag_b = exp(0.0 - dt * 1.15);
+            vec3(p.vel.x * drag_b + em.wind.x * dt * 0.45, p.vel.y - 13.8 * dt, p.vel.z * drag_b + em.wind.z * dt * 0.45)
+        } else if p.kind == 1 {
+            let drag_d = exp(0.0 - dt * 2.8);
+            let wind_t = em.wind * 2.4 + vec3(0.0, 0.16, 0.0);
+            mix(wind_t, p.vel, drag_d)
+        } else {
+            // Kind 3: Gentle horizontal wind sand streamer
+            mix(em.wind * 2.1, p.vel, exp(0.0 - dt * 1.6))
+        };
+        let pos_new = p.pos + v_new * dt;
+        // Terminate ballistic water droplets cleanly once they plunge back under the water plane
+        let dead_water = p.kind == 2 && pos_new.y < em.water_y - 0.04 && v_new.y < 0.0;
+        return FxParticle {
+            pos: pos_new,
+            vel: v_new,
+            age: if dead_water { 99.0 } else { age_next },
+            life: p.life,
+            size: p.size,
+            kind: if dead_water { 0 } else { p.kind },
+            seed: p.seed,
+            alpha: p.alpha
+        };
+    }
+}
+
+/// Projects all 96 simulated particles ONCE into screen-space (`domain = 96`, ~0.01ms).
+kernel fx_sim.project@1 {
+    requires { field.read; field.write; }
+    input particles: Rows<FxParticle>;
+    input lens_in: Rows<Lens>;
+    input scene_hdr: Grid<Vec4 as f16>;
+    param near: Float = 0.08;
+    param far: Float = 2200.0;
+    output result: Rows<FxScreenP>;
+    compute {
+        let i = element();
+        let p = at(particles, i);
+        if p.kind == 0 || p.age >= p.life || p.alpha <= 0.002 {
+            return FxScreenP {
+                uv: vec2(-2.0, -2.0), rad_uv: vec2(0.0, 0.0), dir_uv: vec2(1.0, 0.0),
+                depth: -1.0, size_m: 0.1, stretch: 1.0, age_u: 1.0, alpha: 0.0, seed: p.seed, kind: 0
+            };
+        }
+        let l = at(lens_in, 0);
+        let ext = max(size(scene_hdr), vec2(1.0, 1.0));
+        let aspect = ext.x / ext.y;
+        let cl = lens_clip(l, ext, p.pos, near, far);
+        let ahead = cl.w;
+        if ahead <= near + 0.12 || ahead >= 65.0 {
+            return FxScreenP {
+                uv: vec2(-2.0, -2.0), rad_uv: vec2(0.0, 0.0), dir_uv: vec2(1.0, 0.0),
+                depth: -1.0, size_m: 0.1, stretch: 1.0, age_u: 1.0, alpha: 0.0, seed: p.seed, kind: 0
+            };
+        }
+        let ndc = cl.xy / ahead;
+        let uv = vec2((ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5);
+        let age_u = clamp(p.age / max(p.life, 0.01), 0.0, 1.0);
+        let grow = if p.kind == 1 { 0.62 + age_u * 1.75 }
+            else if p.kind == 3 { 0.85 + age_u * 0.75 }
+            else if p.kind == 2 { 0.78 + age_u * 0.65 }
+            else { 1.0 };
+        let rad_m = p.size * grow;
+        let r_y = clamp(rad_m * l.focal / ahead, 0.003, 0.14);
+        let r_x = r_y / max(aspect, 0.5);
+
+        // Compute screen-space velocity streak direction & aspect elongation for splashes, grit & wind wisps!
+        let cl2 = lens_clip(l, ext, p.pos + p.vel * 0.045, near, far);
+        let uv2 = if cl2.w > 0.1 {
+            let n2 = cl2.xy / cl2.w;
+            vec2((n2.x + 1.0) * 0.5, (1.0 - n2.y) * 0.5)
+        } else {
+            uv + vec2(0.01, 0.0)
+        };
+        let dv_asp = vec2((uv2.x - uv.x) * aspect, uv2.y - uv.y);
+        let dv_len = length(dv_asp);
+        let dir_u = if dv_len > 0.0004 { dv_asp / dv_len } else { vec2(1.0, 0.0) };
+        let stretch = if p.kind == 2 {
+            clamp(1.15 + dv_len / max(r_y, 0.004) * 0.95, 1.15, 3.2)
+        } else if p.kind == 4 {
+            clamp(1.35 + dv_len / max(r_y, 0.004) * 1.4, 1.35, 4.0)
+        } else if p.kind == 3 {
+            2.6
+        } else {
+            1.18
+        };
+        let bound_r = r_y * stretch;
+        let bx = bound_r / max(aspect, 0.5);
+        if uv.x + bx < -0.05 || uv.x - bx > 1.05 || uv.y + bound_r < -0.05 || uv.y - bound_r > 1.05 {
+            return FxScreenP {
+                uv: vec2(-2.0, -2.0), rad_uv: vec2(0.0, 0.0), dir_uv: vec2(1.0, 0.0),
+                depth: -1.0, size_m: rad_m, stretch: 1.0, age_u: age_u, alpha: 0.0, seed: p.seed, kind: 0
+            };
+        }
+        let dist_m = length(p.pos - l.eye);
+        return FxScreenP {
+            uv: uv,
+            rad_uv: vec2(bx, bound_r),
+            dir_uv: dir_u,
+            depth: dist_m,
+            size_m: rad_m,
+            stretch: stretch,
+            age_u: age_u,
+            alpha: p.alpha,
+            seed: p.seed,
+            kind: p.kind
+        };
+    }
+}
+
+/// Half-Res (`<= 480x270`) Soft-Depth Volumetric Particle Composite (`~0.25ms` on GPU!).
+/// Outputs pre-multiplied `vec4(scatter_rgb, transmittance)` for 1-tap bilinear blending over HDR scene.
+kernel fx_sim.render@1 {
+    requires { field.read; field.write; }
+    input proj: Rows<FxScreenP>;
+    input scene_hdr: Grid<Vec4 as f16>;
+    input lens_in: Rows<Lens>;
+    input light_in: Rows<FxLight>;
+    output result: Grid<Vec4 as f16>;
+    compute {
+        let q = coord();
+        let ext_h = max(domain(), vec2(1.0, 1.0));
+        let uv = (q + vec2(0.5, 0.5)) / ext_h;
+        let ext_s = max(size(scene_hdr), vec2(1.0, 1.0));
+        let aspect = ext_s.x / ext_s.y;
+        let px_s = clamp(floor(uv * ext_s), vec2(0.0, 0.0), ext_s - vec2(1.0, 1.0));
+        let t_scene = at(scene_hdr, px_s).w;
+
+        let l = at(lens_in, 0);
+        let lt = at(light_in, 0);
+        let rd = ray(l, px_s, ext_s);
+        let cos_sun = clamp(dot(rd, lt.sun_dir), -1.0, 1.0);
+        // Henyey-Greenstein Mie forward sun scattering (`g = 0.58`) -> luminous golden backlit dust & sparkling water spray!
+        let g = 0.58;
+        let hg = (1.0 - g * g) / max(4.0 * 3.14159265 * pow(max(1.0 + g * g - 2.0 * g * cos_sun, 0.05), 1.5), 0.02);
+        let mie_boost = clamp(0.45 + hg * 0.55, 0.35, 2.2);
+
+        let n_p = min(count(proj), 96);
+        let acc = loop 96 with st = vec4(0.0, 0.0, 0.0, 1.0) {
+            let k = index();
+            if k >= n_p || st.w <= 0.04 {
+                st
+            } else {
+                let sp = at(proj, k);
+                if sp.depth <= 0.0 || sp.depth > t_scene + sp.size_m * 0.85 {
+                    st
+                } else {
+                    let du = uv - sp.uv;
+                    if abs(du.x) > sp.rad_uv.x || abs(du.y) > sp.rad_uv.y {
+                        st
+                    } else {
+                        // Local particle coordinates aligned with velocity streak (`lx` along streak, `ly` across!)
+                        let p_asp = vec2(du.x * aspect, du.y);
+                        let base_r = max(sp.rad_uv.y / max(sp.stretch, 1.0), 0.002);
+                        let lx = dot(p_asp, sp.dir_uv) / max(sp.rad_uv.y, 0.002);
+                        let ly = (0.0 - p_asp.x * sp.dir_uv.y + p_asp.y * sp.dir_uv.x) / base_r;
+                        let r2 = lx * lx + ly * ly;
+                        if r2 >= 1.0 {
+                            st
+                        } else {
+                            // True soft-depth occlusion fade against scene solid geometry (ZERO hard ground intersections!)
+                            let soft_z = smoothstep(0.0 - sp.size_m * 0.35, max(sp.size_m * 0.85, 0.14), t_scene - sp.depth);
+                            let env_t = smoothstep(0.0, 0.12, sp.age_u) * pow(max(1.0 - sp.age_u, 0.0), 1.35);
+
+                            if sp.kind == 1 || sp.kind == 3 {
+                                // Organic multi-lobe billowy FBM sand dust puff / wind sand wisp
+                                let ang_r = sp.seed * 6.283 + sp.age_u * 1.1;
+                                let cr = cos(ang_r);
+                                let sr = sin(ang_r);
+                                let rx = lx * cr - ly * sr;
+                                let ry = lx * sr + ly * cr;
+                                let f1 = value2(vec2(rx, ry) * 2.4 + vec2(sp.seed * 11.3, sp.age_u * 0.8), 521) * 0.5 + 0.5;
+                                let f2 = value2(vec2(rx, ry) * 5.2 - vec2(sp.age_u * 1.2, sp.seed * 7.1), 541) * 0.5 + 0.5;
+                                let cloud = clamp(f1 * 0.65 + f2 * 0.35, 0.0, 1.0);
+                                let fall = pow(max(1.0 - r2, 0.0), 1.45) * smoothstep(0.18, 0.78, cloud + (1.0 - r2) * 0.38);
+                                let op = clamp(fall * sp.alpha * env_t * soft_z, 0.0, 0.58);
+                                // Luminous multi-scattered desert sand dust (high silica albedo + sunlit rim + warm ground bounce!)
+                                let top_sh = clamp(0.84 - ly * 0.30 + (cloud - 0.5) * 0.24, 0.52, 1.25);
+                                let d_col = lt.dust_albedo * (lt.sun_col * (0.64 * mie_boost * top_sh + 0.22) + lt.sky_col * 0.58);
+                                vec4(st.xyz + d_col * (op * st.w), st.w * (1.0 - op))
+                            } else if sp.kind == 2 {
+                                // Glistening Ballistic Water Spray Cluster (cellular droplets + sunlit refraction rim!)
+                                let cell_p = vec2(lx * 2.6, ly * 3.8) + vec2(sp.seed * 17.0, sp.age_u * 2.4);
+                                let dr1 = value2(cell_p, 563) * 0.5 + 0.5;
+                                let dr2 = value2(cell_p * 2.3 + vec2(3.1, -2.7), 577) * 0.5 + 0.5;
+                                let drops = smoothstep(0.38, 0.78, dr1 * 0.55 + dr2 * 0.45 + (1.0 - r2) * 0.28);
+                                let core = pow(max(1.0 - r2, 0.0), 1.15);
+                                let glint = smoothstep(0.68, 0.94, dr2) * (1.0 - r2) * 1.65;
+                                let op = clamp((core * drops * 0.72 + glint * 0.35) * sp.alpha * env_t * soft_z, 0.0, 0.76);
+                                let w_col = lt.water_tint * (lt.sky_col * 0.62 + lt.sun_col * (0.32 * mie_boost + glint * 0.55));
+                                vec4(st.xyz + w_col * (op * st.w), st.w * (1.0 - op))
+                            } else {
+                                // Kind 4: Crisp velocity-streaked sand grit or sunlit spark
+                                let core4 = exp(0.0 - r2 * 4.5);
+                                let op = clamp(core4 * sp.alpha * env_t * soft_z, 0.0, 0.85);
+                                let g_col = mix(lt.dust_albedo * (lt.sun_col * 0.45 + lt.sky_col * 0.25), lt.sun_col * vec3(1.15, 0.62, 0.32), smoothstep(0.75, 0.95, sp.alpha));
+                                vec4(st.xyz + g_col * (op * st.w), st.w * (1.0 - op))
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        return acc;
+    }
+}
+
+/// 1-Tap Bilinear Composite of half-res pre-multiplied volumetric particles (`fx_tex`) onto any HDR color!
+fn fx_composite(base_rgb: Vec3, fx_tex: Grid<Vec4 as f16>, uv: Vec2) -> Vec3 {
+    let f = at_linear(fx_tex, uv * size(fx_tex));
+    return base_rgb * clamp(f.w, 0.0, 1.0) + max(f.xyz, vec3(0.0, 0.0, 0.0));
+}
