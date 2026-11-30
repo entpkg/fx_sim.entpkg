@@ -48,7 +48,7 @@ struct FxParticle {
     age: Float;
     life: Float;
     size: Float;
-    kind: Int;    // 0 = dead | 1 = dust puff | 2 = water spray/droplet | 3 = wind sand wisp | 4 = grit/spark
+    kind: Int;    // 0 = dead | 1 = dust puff | 2 = water spray/droplet | 3 = wind sand wisp | 4 = matte sand grit | 5 = blade spark
     seed: Float;
     alpha: Float;
 }
@@ -212,34 +212,38 @@ kernel fx_sim.step@1 {
             };
         }
 
-        // 2. Secondary Fine Droplets / Tossed Sand Grit / Blade Sparks (`56..79`)
+        // 2. Secondary Fine Water Droplets / Matte Tossed Sand Grit (sprint/roll/impact only!) / Blade Sparks (`slash_w` only!) (`56..79`)
         let li2 = i - 56;
         let cur2 = (ck.frame_id * 3) % 24;
         let slot_d2 = (li2 - cur2 + 24) % 24;
-        let want2 = if em.roll_w > 0.12 || em.impact > 0.25 || em.slash_w > 0.20 { 3 }
-            else if em.grounded != 0 && em.speed > 1.8 && step_peak > 0.45 { 1 }
+        let want2 = if em.roll_w > 0.14 || em.impact > 0.30 || em.slash_w > 0.22 { 3 }
+            else if em.grounded != 0 && ((in_w && em.speed > 1.8) || (!in_w && em.speed > 4.2)) && step_peak > 0.50 { 1 }
             else { 0 };
         if i >= 56 && i < 80 && slot_d2 < want2 && (!alive || age_next > p.life * 0.65) {
-            let is_bl = em.slash_w > 0.20 && slot_d2 == 0;
+            let is_bl = em.slash_w > 0.22 && slot_d2 == 0;
             let sp_p = if is_bl {
                 em.blade_pos
             } else {
-                em.pos + vec3(cos(ang) * 0.20 * r1, 0.05 + r2 * 0.12, sin(ang) * 0.20 * r1)
+                em.pos + vec3(cos(ang) * 0.20 * r1, 0.04 + r2 * 0.08, sin(ang) * 0.20 * r1)
             };
             let v_gr = if is_bl {
                 em.blade_dir * (3.2 + r2 * 2.4) + vec3(cos(ang) * 1.1, 1.2 + r3 * 1.8, sin(ang) * 1.1)
+            } else if in_w {
+                vec3(cos(ang) * (1.2 + r2 * 2.2) - em.vel_xz.x * 0.15, 1.8 + r3 * 2.4, sin(ang) * (1.2 + r2 * 2.2) - em.vel_xz.y * 0.15)
             } else {
-                vec3(cos(ang) * (1.2 + r2 * 2.2) - em.vel_xz.x * 0.15, 1.8 + r3 * 2.6, sin(ang) * (1.2 + r2 * 2.2) - em.vel_xz.y * 0.15)
+                // Low arcing matte desert sand grains kicked up only on fast sprinting, rolling or hard landing (NEVER sparks!)
+                vec3(cos(ang) * (0.65 + r2 * 1.35) - em.vel_xz.x * 0.18, 0.75 + r3 * 1.35, sin(ang) * (0.65 + r2 * 1.35) - em.vel_xz.y * 0.18)
             };
+            let k2 = if in_w { 2 } else if is_bl { 5 } else { 4 };
             return FxParticle {
                 pos: sp_p,
                 vel: v_gr,
                 age: 0.0,
-                life: mix(0.26, 0.56, r1),
-                size: if in_w { mix(0.032, 0.068, r3) } else { mix(0.020, 0.044, r3) },
-                kind: if in_w { 2 } else { 4 },
+                life: if k2 == 4 { mix(0.22, 0.44, r1) } else { mix(0.26, 0.56, r1) },
+                size: if k2 == 2 { mix(0.032, 0.068, r3) } else if k2 == 5 { mix(0.018, 0.034, r3) } else { mix(0.012, 0.024, r3) },
+                kind: k2,
                 seed: r0,
-                alpha: if is_bl && !in_w { 0.92 } else { mix(0.55, 0.88, r2) }
+                alpha: if k2 == 5 { 0.88 } else if k2 == 2 { mix(0.55, 0.85, r2) } else { mix(0.42, 0.66, r2) }
             };
         }
 
@@ -273,8 +277,8 @@ kernel fx_sim.step@1 {
             };
         }
 
-        // Physical Integration: Ballistic Gravity for Water/Grit vs Aerodynamic Wind Drag & Thermal Lift for Dust!
-        let v_new = if p.kind == 2 || p.kind == 4 {
+        // Physical Integration: Ballistic Gravity for Water/Grit/Sparks vs Aerodynamic Wind Drag & Thermal Lift for Dust!
+        let v_new = if p.kind == 2 || p.kind == 4 || p.kind == 5 {
             let drag_b = exp(0.0 - dt * 1.15);
             vec3(p.vel.x * drag_b + em.wind.x * dt * 0.45, p.vel.y - 13.8 * dt, p.vel.z * drag_b + em.wind.z * dt * 0.45)
         } else if p.kind == 1 {
@@ -355,7 +359,9 @@ kernel fx_sim.project@1 {
         let stretch = if p.kind == 2 {
             clamp(1.15 + dv_len / max(r_y, 0.004) * 0.95, 1.15, 3.2)
         } else if p.kind == 4 {
-            clamp(1.35 + dv_len / max(r_y, 0.004) * 1.4, 1.35, 4.0)
+            clamp(1.05 + dv_len / max(r_y, 0.004) * 0.55, 1.05, 2.0)
+        } else if p.kind == 5 {
+            clamp(1.45 + dv_len / max(r_y, 0.004) * 1.6, 1.45, 4.2)
         } else if p.kind == 3 {
             2.6
         } else {
@@ -466,12 +472,18 @@ kernel fx_sim.render@1 {
                                 let op = clamp((core * drops * 0.72 + glint * 0.35) * sp.alpha * env_t * soft_z, 0.0, 0.76);
                                 let w_col = lt.water_tint * (lt.sky_col * 0.62 + lt.sun_col * (0.32 * mie_boost + glint * 0.55));
                                 vec4(st.xyz + w_col * (op * st.w), st.w * (1.0 - op))
-                            } else {
-                                // Kind 4: Crisp velocity-streaked sand grit or sunlit spark
+                            } else if sp.kind == 4 {
+                                // Kind 4: Matte Earthy Desert Sand Grit / Pebbles (strictly non-emissive, NEVER glowing sparks!)
                                 let core4 = exp(0.0 - r2 * 4.5);
-                                let op = clamp(core4 * sp.alpha * env_t * soft_z, 0.0, 0.85);
-                                let g_col = mix(lt.dust_albedo * (lt.sun_col * 0.45 + lt.sky_col * 0.25), lt.sun_col * vec3(1.15, 0.62, 0.32), smoothstep(0.75, 0.95, sp.alpha));
+                                let op = clamp(core4 * sp.alpha * env_t * soft_z, 0.0, 0.72);
+                                let g_col = lt.dust_albedo * (lt.sun_col * 0.44 + lt.sky_col * 0.28);
                                 vec4(st.xyz + g_col * (op * st.w), st.w * (1.0 - op))
+                            } else {
+                                // Kind 5: Hot Combat Weapon Blade Sparks (ONLY spawned on `slash_w > 0.22`!)
+                                let core5 = exp(0.0 - r2 * 5.0);
+                                let op = clamp(core5 * sp.alpha * env_t * soft_z, 0.0, 0.88);
+                                let s_col = lt.sun_col * vec3(1.15, 0.58, 0.26);
+                                vec4(st.xyz + s_col * (op * st.w), st.w * (1.0 - op))
                             }
                         }
                     }
